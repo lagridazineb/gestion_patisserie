@@ -46,7 +46,12 @@ router.get('/daily', authMiddleware, adminMiddleware, async (req, res) => {
     const date = req.query.date || todayStr()
 
     const [salesRows] = await pool.query('SELECT * FROM sales WHERE DATE(created_at) = ?', [date])
-    const [allReservationsRows] = await pool.query('SELECT * FROM reservations')
+    // Agrégats SQL (au lieu de charger TOUTES les commandes, photos comprises, en mémoire).
+    const [[soldesRow]] = await pool.query(
+      'SELECT COALESCE(SUM(solde_amount), 0) AS t FROM reservations WHERE solde_paid = 1 AND solde_paid_at IS NOT NULL AND DATE(solde_paid_at) = ?',
+      [date]
+    )
+    const [[resteRow]] = await pool.query('SELECT COALESCE(SUM(reste_a_payer), 0) AS t FROM reservations WHERE solde_paid = 0')
     const [reservationsTodayRows] = await pool.query('SELECT * FROM reservations WHERE DATE(created_at) = ?', [date])
     const [refundsRows] = await pool.query('SELECT * FROM refunds WHERE DATE(created_at) = ?', [date])
     const [purchasesRows] = await pool.query('SELECT * FROM purchases WHERE DATE(created_at) = ?', [date])
@@ -56,7 +61,6 @@ router.get('/daily', authMiddleware, adminMiddleware, async (req, res) => {
     const reservations = reservationsTodayRows.map((r) => ({
       ...r, total: Number(r.total), avance: Number(r.avance), avanceInitiale: Number(r.avance_initiale),
     }))
-    const allReservations = allReservationsRows
 
     const ventesCaisse = sales.reduce((sum, s) => sum + s.total, 0)
     const especes = sales.filter((s) => s.paymentType === 'cash').reduce((sum, s) => sum + s.total, 0)
@@ -66,13 +70,11 @@ router.get('/daily', authMiddleware, adminMiddleware, async (req, res) => {
     const fondsCaisseTotal = fondsRows.reduce((s, f) => s + Number(f.amount), 0)
 
     const avanceNouvellesCommandes = reservations.reduce((sum, r) => sum + (r.avance_initiale !== null ? Number(r.avance_initiale) : Number(r.avance)), 0)
-    const soldesEncaissesJour = allReservations
-      .filter((r) => r.solde_paid && r.solde_paid_at && new Date(r.solde_paid_at).toISOString().slice(0, 10) === date)
-      .reduce((sum, r) => sum + (Number(r.solde_amount) || 0), 0)
+    const soldesEncaissesJour = Number(soldesRow.t) || 0
     const depots = avanceNouvellesCommandes + soldesEncaissesJour
     const solde = ventesCaisse + depots + fondsCaisseTotal - remboursements
 
-    const resteCommandes = allReservations.filter((r) => !r.solde_paid).reduce((sum, r) => sum + Number(r.reste_a_payer), 0)
+    const resteCommandes = Number(resteRow.t) || 0
     const totalCommandes = avanceNouvellesCommandes + soldesEncaissesJour
 
     res.json({
@@ -177,14 +179,28 @@ router.get('/by-user', authMiddleware, adminMiddleware, async (req, res) => {
       `SELECT id, name, email, role FROM users WHERE role IN ('admin', 'caissier') ORDER BY role DESC, name ASC`
     )
 
-    const [salesRows] = await pool.query(
-      date ? 'SELECT * FROM sales WHERE created_at >= ? AND created_at < DATE_ADD(?, INTERVAL 1 DAY)' : 'SELECT * FROM sales',
-      date ? [date, date] : []
-    )
-    const [reservationRows] = await pool.query(
-      date ? 'SELECT * FROM reservations WHERE created_at >= ? AND created_at < DATE_ADD(?, INTERVAL 1 DAY)' : 'SELECT * FROM reservations',
-      date ? [date, date] : []
-    )
+    // Lecture PAR LOTS (300 lignes à la fois) au lieu de charger toute la table en mémoire :
+    // en mode "Tout l'historique", l'ancien `SELECT * FROM sales/reservations` montait en RAM
+    // (articles + photos des commandes) et pouvait dépasser les 512 Mo du serveur (instance
+    // plantée "Ran out of memory"). On récupère d'abord les id (lignes minces, pas de tri
+    // lourd), puis le contenu de ces id seulement.
+    const range = date ? 'created_at >= ? AND created_at < DATE_ADD(?, INTERVAL 1 DAY)' : null
+    const rangeParams = date ? [date, date] : []
+    async function forEachBatch(table, cb, size = 300) {
+      let lastId = 0
+      for (;;) {
+        const [idRows] = await pool.query(
+          `SELECT id FROM ${table} WHERE id > ?${range ? ' AND ' + range : ''} ORDER BY id ASC LIMIT ?`,
+          [lastId, ...rangeParams, size]
+        )
+        if (idRows.length === 0) break
+        const ids = idRows.map((r) => r.id)
+        const [rows] = await pool.query(`SELECT * FROM ${table} WHERE id IN (?)`, [ids])
+        for (const r of rows) cb(r)
+        lastId = ids[ids.length - 1]
+        if (idRows.length < size) break
+      }
+    }
 
     function safeItems(raw) {
       if (!raw) return []
@@ -211,21 +227,21 @@ router.get('/by-user', authMiddleware, adminMiddleware, async (req, res) => {
       }
     }
 
-    for (const s of salesRows) {
+    await forEachBatch('sales', (s) => {
       const key = s.created_by && buckets[s.created_by] ? s.created_by : UNATTRIBUTED
       const b = buckets[key]
       b.nbVentes += 1
       b.totalVentes += Number(s.total)
       addToCategories(b.categories, safeItems(s.items))
-    }
+    })
 
-    for (const r of reservationRows) {
+    await forEachBatch('reservations', (r) => {
       const key = r.created_by && buckets[r.created_by] ? r.created_by : UNATTRIBUTED
       const b = buckets[key]
       b.nbCommandes += 1
       b.totalCommandes += Number(r.total)
       addToCategories(b.categories, safeItems(r.items))
-    }
+    })
 
     function formatBucket(b) {
       const categories = Object.entries(b.categories)
