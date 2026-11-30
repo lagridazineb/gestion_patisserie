@@ -416,9 +416,19 @@ export async function resetRetoursCaisse(password) {
 
 
 export function subscribeToStockUpdates(callback, intervalMs = 8000) {
-  const id = setInterval(() => callback(), intervalMs)
+  // Une seule actualisation à la fois, et seulement quand l'onglet est visible. Avant, chaque page
+  // relançait ses requêtes toutes les 8 s même onglet en arrière-plan et sans attendre la fin de
+  // la précédente : plusieurs requêtes lourdes (toutes les ventes/commandes) s'empilaient sur le
+  // serveur gratuit (512 Mo) jusqu'à le faire planter ("Ran out of memory").
+  let running = false
+  const run = async () => {
+    if (running) return
+    running = true
+    try { await callback() } catch (e) { /* l'erreur est déjà gérée par l'appelant */ } finally { running = false }
+  }
+  const id = setInterval(() => { if (document.visibilityState === 'visible') run() }, intervalMs)
   // Rafraîchit aussi immédiatement quand l'onglet redevient visible (ex: on revient sur l'appli)
-  const onVisible = () => { if (document.visibilityState === 'visible') callback() }
+  const onVisible = () => { if (document.visibilityState === 'visible') run() }
   document.addEventListener('visibilitychange', onVisible)
   return () => {
     clearInterval(id)
