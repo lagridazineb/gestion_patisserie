@@ -242,6 +242,102 @@ router.post('/:id/force-close', authMiddleware, adminMiddleware, async (req, res
   }
 })
 
+// ---------------------------------------------------------------------------------------------
+// Récapitulatif de stock du reçu "Vider la caisse" : pour la période écoulée depuis le dernier
+// vidage, combien les préparateurs ont ENTRÉ (production), combien ce caissier a VENDU (et
+// combien toutes les caisses ensemble), et ce qu'il RESTE en stock dans la pâtisserie.
+// Le patron peut comparer le "Reste" imprimé avec ce qu'il compte réellement sur les étagères :
+// toute différence = quelque chose a été pris/perdu sans être enregistré.
+// ---------------------------------------------------------------------------------------------
+let vidageTableReady = false
+async function ensureVidageTable() {
+  if (vidageTableReady) return
+  await pool.query(
+    `CREATE TABLE IF NOT EXISTS vidage_log (
+       id BIGINT NOT NULL PRIMARY KEY,
+       user_id INT NOT NULL,
+       user_name VARCHAR(255) DEFAULT NULL,
+       created_at DATETIME NOT NULL,
+       KEY idx_vidage_created (created_at)
+     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`
+  )
+  vidageTableReady = true
+}
+
+function parseJson(raw, fallback) {
+  if (raw === null || raw === undefined) return fallback
+  if (typeof raw === 'object') return raw
+  try { return JSON.parse(raw) } catch (e) { return fallback }
+}
+
+// Cumule les quantités vendues par produit (moins ce qui a été remboursé).
+function addSold(map, itemsRaw, refundedRaw) {
+  const refunded = parseJson(refundedRaw, {}) || {}
+  for (const it of parseJson(itemsRaw, [])) {
+    if (!it || it.id === undefined || it.id === null) continue
+    const qty = (Number(it.qty) || 0) - (Number(refunded[it.id]) || 0)
+    if (qty <= 0) continue
+    const e = map[it.id] || (map[it.id] = { productId: String(it.id), name: it.name || String(it.id), category: it.category || null, qty: 0 })
+    e.qty += qty
+  }
+}
+
+async function buildStockRecap(mySalesRows) {
+  // Début de période = dernier vidage enregistré (s'il date de moins de 24 h), sinon minuit.
+  let periodStart = null
+  try {
+    await ensureVidageTable()
+    const [[row]] = await pool.query(
+      `SELECT IF(MAX(created_at) IS NOT NULL AND MAX(created_at) >= NOW() - INTERVAL 24 HOUR,
+                 MAX(created_at), CONCAT(CURDATE(), ' 00:00:00')) AS start FROM vidage_log`
+    )
+    periodStart = row.start
+  } catch (e) {
+    console.error('vider: table des vidages indisponible, période = depuis minuit :', e.message)
+  }
+  if (!periodStart) {
+    const [[row]] = await pool.query("SELECT CONCAT(CURDATE(), ' 00:00:00') AS start")
+    periodStart = row.start
+  }
+
+  const [prodRows] = await pool.query(
+    `SELECT product_id, MAX(product_name) AS name, MAX(category) AS category, SUM(quantity) AS qty
+     FROM production_entries WHERE created_at >= ? GROUP BY product_id`,
+    [periodStart]
+  )
+  const production = prodRows
+    .filter((r) => Number(r.qty) !== 0)
+    .map((r) => ({ productId: r.product_id ? String(r.product_id) : null, name: r.name, category: r.category, qty: Number(r.qty) }))
+
+  const soldMineMap = {}
+  for (const sale of mySalesRows) addSold(soldMineMap, sale.items, sale.refunded_qty)
+
+  const soldAllMap = {}
+  const [allSalesRows] = await pool.query('SELECT items, refunded_qty FROM sales WHERE created_at >= ?', [periodStart])
+  for (const sale of allSalesRows) addSold(soldAllMap, sale.items, sale.refunded_qty)
+
+  const [stockRows] = await pool.query('SELECT product_id, quantity FROM stock_quantities WHERE quantity <> 0')
+  const stock = stockRows.map((r) => ({ productId: String(r.product_id), qty: Number(r.quantity) }))
+
+  return {
+    periodStart,
+    production,
+    soldMine: Object.values(soldMineMap),
+    soldAll: Object.values(soldAllMap),
+    stock,
+  }
+}
+
+// Enregistre ce vidage comme nouveau repère : le prochain reçu commencera à partir de maintenant.
+async function markVidage(user) {
+  try {
+    await ensureVidageTable()
+    await pool.query('INSERT INTO vidage_log (id, user_id, user_name, created_at) VALUES (?, ?, ?, NOW())', [Date.now(), user.id, user.name])
+  } catch (e) {
+    console.error('vider: impossible d\'enregistrer le repère de vidage :', e.message)
+  }
+}
+
 // "Vider la caisse" : le code est requis, puis on clôture la session en cours avec le détail
 // COMPLET de toutes les ventes/commandes faites depuis l'ouverture (pour le reçu imprimé),
 // SANS rouvrir de session : la prochaine ouverture sera la première connexion après ce vidage
@@ -289,6 +385,11 @@ router.post('/vider', authMiddleware, async (req, res) => {
       createdAt: clearLogRow.created_at,
     } : null
 
+    // Récap stock (entrées préparateurs / ventes / reste). Une erreur ici ne doit jamais empêcher
+    // de vider la caisse : le reçu s'imprime alors simplement sans cette section.
+    let stockRecap = null
+    try { stockRecap = await buildStockRecap(salesRows) } catch (e) { console.error('vider: récap stock impossible :', e.message) }
+
     await pool.query(
       `UPDATE cashier_sessions SET closed_at = NOW(), status = 'closed',
        closing_sales_total = ?, closing_sales_count = ?, closing_commandes_total = ?, closing_commandes_count = ?
@@ -297,11 +398,13 @@ router.post('/vider', authMiddleware, async (req, res) => {
     )
 
     const [closedRows] = await pool.query('SELECT * FROM cashier_sessions WHERE id = ?', [session.id])
+    await markVidage(user)
 
     res.json({
       closedSession: mapSession(closedRows[0]),
       newSession: null,
       clearLog,
+      stockRecap,
       sales: salesRows.map((s) => ({
         id: s.id, ticketNumber: s.ticket_number, items: safeItems(s.items),
         total: Number(s.total), paymentType: s.payment_type, createdAt: s.created_at,
