@@ -684,6 +684,8 @@ export default function POSPage() {
                   <p className="text-black text-[10.5px]">Dépôt initial : {viderReceipt.closedSession.openingAmount.toFixed(2)} DH</p>
                 </ReceiptHeader>
 
+                <StockRecapSection recap={viderReceipt.stockRecap} products={ALL_PRODUCTS} periodEnd={viderReceipt.closedSession.closedAt} />
+
                 {viderReceipt.sales.length > 0 && (
                   <div className="mb-3">
                     <p className="font-bold text-black border-b border-dashed border-black pb-1 mb-1.5">Ventes ({viderReceipt.sales.length})</p>
@@ -779,6 +781,96 @@ export default function POSPage() {
           </motion.div>
         )}
       </AnimatePresence>
+    </div>
+  )
+}
+
+// Date/heure courte pour la période du récap ("27/11 14:30"). Les dates serveur sont "YYYY-MM-DD HH:mm:ss".
+function shortDateTime(value) {
+  if (!value) return '—'
+  const d = new Date(String(value).replace(' ', 'T'))
+  if (isNaN(d.getTime())) return String(value)
+  return d.toLocaleString('fr-FR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+}
+
+// Regroupe, par catégorie puis par produit : Entré (préparateurs) / Vendu (ce caissier) / Reste (stock).
+function buildRecapGroups(recap, products) {
+  const meta = {}
+  products.forEach((p) => { meta[p.id] = p })
+  const rows = {}
+  const touch = (key, name, category) => {
+    if (!rows[key]) rows[key] = { key, name, category, entre: 0, vendu: 0, venduAll: 0, reste: 0 }
+    return rows[key]
+  }
+  recap.production.forEach((e) => { touch(e.productId || e.name, e.name, e.category).entre += e.qty })
+  recap.soldMine.forEach((e) => { touch(e.productId, e.name, e.category).vendu += e.qty })
+  recap.soldAll.forEach((e) => { touch(e.productId, e.name, e.category).venduAll += e.qty })
+  recap.stock.forEach((e) => { touch(e.productId, e.productId, null).reste = e.qty })
+
+  const groups = {}
+  Object.values(rows).forEach((r) => {
+    const p = meta[r.key]
+    const category = (p && p.category) || r.category || 'autre'
+    const name = p ? getProductDisplayName(p, 'fr') : (r.name || r.key)
+    if (!r.entre && !r.vendu && !r.venduAll && !r.reste) return
+    if (!groups[category]) groups[category] = { category, items: [], entre: 0, vendu: 0, venduAll: 0, reste: 0 }
+    const g = groups[category]
+    g.items.push({ ...r, name })
+    g.entre += r.entre; g.vendu += r.vendu; g.venduAll += r.venduAll; g.reste += r.reste
+  })
+  const order = ALL_POS_CATEGORIES.map((c) => c.id)
+  return Object.values(groups)
+    .map((g) => ({ ...g, items: g.items.sort((a, b) => a.name.localeCompare(b.name, 'fr')) }))
+    .sort((a, b) => {
+      const ia = order.indexOf(a.category), ib = order.indexOf(b.category)
+      return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib) || a.category.localeCompare(b.category)
+    })
+}
+
+// Section du reçu "Vider la caisse" : ce que les préparateurs ont entré, ce que le caissier a
+// vendu, et ce qu'il reste en stock — par catégorie. "Réel : ____" = à remplir à la main après
+// avoir compté sur l'étagère, pour repérer ce qui manque.
+function StockRecapSection({ recap, products, periodEnd }) {
+  const groups = useMemo(() => (recap ? buildRecapGroups(recap, products) : []), [recap, products])
+  if (!recap) return null
+  const fmt = (n) => formatQty(Math.round(n * 100) / 100)
+  const catLabel = (id) => {
+    const c = ALL_POS_CATEGORIES.find((x) => x.id === id) || findCategory(id)
+    return (c && c.label) || id
+  }
+  const colCls = 'grid grid-cols-[minmax(0,1fr)_2.4rem_2.4rem_2.4rem] gap-x-1 text-right'
+  return (
+    <div className="mb-3 pt-2 border-t border-dashed border-black">
+      <p className="font-bold text-black border-b border-dashed border-black pb-1 mb-1">Stock de la période</p>
+      <p className="text-[10px] text-black leading-tight">Du {shortDateTime(recap.periodStart)} au {shortDateTime(periodEnd)}</p>
+      <p className="text-[9.5px] text-black leading-tight mb-1.5">Entré = saisi par les préparateurs · Vendu = ventes de ce caissier · Reste = stock restant</p>
+      {groups.length === 0 ? (
+        <p className="italic text-black text-center py-1">Aucun mouvement de stock sur cette période</p>
+      ) : (
+        <>
+          <div className={`${colCls} font-bold text-black border-b border-black pb-0.5 mb-1`}>
+            <span className="text-left">Produit</span><span>Entré</span><span>Vendu</span><span>Reste</span>
+          </div>
+          {groups.map((g) => (
+            <div key={g.category} className="mb-2">
+              <div className={`${colCls} font-bold text-black uppercase`}>
+                <span className="text-left truncate">{catLabel(g.category)}</span>
+                <span>{fmt(g.entre)}</span><span>{fmt(g.vendu)}</span><span>{fmt(g.reste)}</span>
+              </div>
+              {g.items.map((it) => (
+                <div key={it.key} className={`${colCls} text-black`}>
+                  <span className="text-left truncate pl-1.5">{it.name}</span>
+                  <span>{fmt(it.entre)}</span><span>{fmt(it.vendu)}</span><span>{fmt(it.reste)}</span>
+                </div>
+              ))}
+              {Math.abs(g.venduAll - g.vendu) > 0.0001 && (
+                <p className="text-[9.5px] text-black pl-1.5">Vendu par toutes les caisses : {fmt(g.venduAll)}</p>
+              )}
+              <p className="text-[10px] text-black pl-1.5 mt-0.5">Réel compté : ________</p>
+            </div>
+          ))}
+        </>
+      )}
     </div>
   )
 }
